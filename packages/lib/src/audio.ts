@@ -9,6 +9,7 @@
  * lines up with video and KLV.
  */
 import type { StreamClock } from './clock';
+import { LevelMeter, rms } from './levels';
 import { parseAudioSpecificConfig, sampleRateIndex, toAdts, toOpusTs, type AacConfig } from './ts/audio';
 import type { AudioCodec, MuxerAudioConfig } from './ts/muxer';
 
@@ -32,6 +33,23 @@ export interface EncodedAudio {
   raw: Uint8Array;
   timestampUs: number;
   durationUs: number;
+}
+
+/** A microphone: pass `id` as AudioOptions.microphoneId or to Streamer.setMicrophone(). */
+export interface MicrophoneInfo {
+  id: string;
+  /** Empty until microphone permission has been granted. */
+  label: string;
+}
+
+/**
+ * The device's microphones. Like cameras, labels (and sometimes IDs) are hidden until microphone
+ * permission is granted; call again after streaming starts or on the `devicechange` event.
+ */
+export async function listMicrophones(): Promise<MicrophoneInfo[]> {
+  if (!navigator.mediaDevices?.enumerateDevices) return [];
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  return devices.filter((d) => d.kind === 'audioinput' && d.deviceId).map((d) => ({ id: d.deviceId, label: d.label }));
 }
 
 export function isAudioEncodingSupported(): boolean {
@@ -146,9 +164,12 @@ export class AudioEncoderPipeline {
   private stopSource?: () => void;
   private readonly timestamper: AudioTimestamper;
   private readonly channels: number;
+  private readonly meter = new LevelMeter();
+  /** Drop captured audio instead of encoding it (muted, with Streamer's dropAudioWhenMuted). */
+  private paused = false;
 
   constructor(
-    private readonly track: MediaStreamTrack,
+    private track: MediaStreamTrack,
     private readonly options: AudioOptions,
     clock: StreamClock,
     private readonly onFrame: (frame: EncodedAudio) => void,
@@ -203,17 +224,49 @@ export class AudioEncoderPipeline {
   start(): void {
     if (!this.codec) throw new Error('AudioEncoderPipeline.prepare() must succeed before start()');
     this.running = true;
+    this.startSource();
+  }
+
+  /**
+   * Capture from another microphone track without restarting the stream: the encoder (and the
+   * stream's timing) carry on, reconfigured if the new track's sample rate differs.
+   */
+  setTrack(track: MediaStreamTrack): void {
+    this.stopSource?.();
+    this.stopSource = undefined;
+    this.track = track;
+    this.meter.reset();
+    if (this.running) this.startSource();
+  }
+
+  /**
+   * Stop (true) or resume (false) sending audio. While paused nothing is encoded or sent at all;
+   * on resuming, timestamps pick up from the stream clock (receivers treat the gap as silence).
+   */
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) this.meter.reset();
+  }
+
+  /** The microphone level, 0..1 (smoothed RMS; 0 while muted, as the track then carries silence). */
+  get level(): number {
+    return this.meter.level;
+  }
+
+  private startSource() {
+    const track = this.track;
     const onBlock = (block: SampleBlock) => {
-      if (!this.running) return;
+      if (!this.running || this.track !== track || this.paused) return;
       try {
+        this.meter.push(rms(block.planes));
         this.encode(block);
       } catch (err) {
         this.fail(err as Error);
       }
     };
-    const source = hasTrackProcessor() ? readTrack(this.track, onBlock) : readWorklet(this.track, onBlock);
+    const source = hasTrackProcessor() ? readTrack(track, onBlock) : readWorklet(track, onBlock);
     this.stopSource = source.stop;
-    source.done.catch((err) => this.fail(err));
+    source.done.catch((err) => this.track === track && this.fail(err));
   }
 
   async stop(): Promise<void> {
@@ -225,7 +278,8 @@ export class AudioEncoderPipeline {
       } catch {
         // Flushing a failed encoder rejects; nothing left to emit.
       }
-      this.encoder.close();
+      // A second stop() may have closed it while this one was flushing.
+      if ((this.encoder.state as CodecState) !== 'closed') this.encoder.close();
     }
   }
 

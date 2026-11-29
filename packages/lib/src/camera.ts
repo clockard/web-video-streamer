@@ -76,6 +76,31 @@ export function videoConstraints(options: CameraOptions): MediaTrackConstraints 
   };
 }
 
+/**
+ * A video track of black frames (what a released camera is replaced with, so the stream and its
+ * viewers carry on). Redrawn at `fps` so encoders keep receiving frames.
+ */
+export function blackVideoTrack(width: number, height: number, fps = 5): { track: MediaStreamTrack; stop: () => void } {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(2, width);
+  canvas.height = Math.max(2, height);
+  const ctx = canvas.getContext('2d')!;
+  const draw = () => {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  };
+  draw();
+  const track = canvas.captureStream(fps).getVideoTracks()[0];
+  const timer = setInterval(draw, 1000 / fps);
+  return {
+    track,
+    stop: () => {
+      clearInterval(timer);
+      track.stop();
+    },
+  };
+}
+
 /** Current digital zoom factor of the track, where supported. */
 export function trackZoom(track: MediaStreamTrack): number {
   const zoom = (track.getSettings() as MediaTrackSettings & { zoom?: number }).zoom;
