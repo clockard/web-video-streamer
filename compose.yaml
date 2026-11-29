@@ -1,0 +1,24 @@
+# MediaMTX, ready to receive the demo's / library's MoQ output.
+#
+#   docker compose up -d
+#
+# Then in the demo choose Output: MediaMTX, with server https://<this host's LAN IP>:8892.
+# Watch at https://<host>:8892/<device-id>/ (MoQ), rtsp://<host>:8554/<device-id>,
+# or http://<host>:8888/<device-id>/ (HLS). Configuration: docker/mediamtx.yml.
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:1.21.3
+    restart: unless-stopped
+    volumes:
+      - ./docker/mediamtx.yml:/mediamtx.yml:ro
+    environment:
+      # For WebRTC viewing from other machines: this host's LAN IP (WebRTC tells
+      # browsers where to send UDP, and the container's own IP is unreachable).
+      MTX_WEBRTCADDITIONALHOSTS: ${MEDIAMTX_HOST_IP:-}
+    ports:
+      - "8892:8892/tcp" # MoQ: certificate fingerprint, MediaMTX's MoQ pages
+      - "8892:8892/udp" # MoQ: WebTransport (HTTP/3), the stream itself
+      - "8554:8554/tcp" # RTSP
+      - "8888:8888/tcp" # HLS
+      - "8889:8889/tcp" # WebRTC (signalling)
+      - "8189:8189/udp" # WebRTC (media)

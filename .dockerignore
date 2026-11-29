@@ -1,0 +1,7 @@
+# Keeps dependencies, build output and local state out of Docker build contexts that include this checkout.
+**/node_modules
+**/dist
+.git
+.idea
+*.log
+relay-mappings.json
