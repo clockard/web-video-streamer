@@ -2,6 +2,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import { createServer as createHttpsServer } from 'node:https';
 import { networkInterfaces } from 'node:os';
 import { certificateHash, generateSelfSignedCertificate, type ServerCertificate } from './cert.js';
+import { AccessControl, type Authorize } from './grants.js';
 import { createRelay } from './relay.js';
 import { StreamError, StreamRegistry } from './streams.js';
 import { createWatchServer, WATCH_PATH } from './watch.js';
@@ -10,6 +11,8 @@ import { createWebTransportRelay, WEBTRANSPORT_PATH } from './webtransport.js';
 export interface RelayServerOptions {
   /** WebSocket / HTTP port (0 = any free port). */
   port: number;
+  /** Interface for the WebSocket / HTTP port, e.g. "127.0.0.1" when only a local proxy should reach it (default: all). */
+  host?: string;
   /** WebTransport UDP port (0 = any free port); undefined disables WebTransport. */
   webTransportPort?: number;
   /** Allowed UDP outputs as "host:port", "host:*" or "*". */
@@ -22,6 +25,22 @@ export interface RelayServerOptions {
   mappingsFile?: string;
   /** When set, the /streams API and watching streams (/watch) require this token. */
   adminToken?: string;
+  /**
+   * When set, every publish and watch must be allowed by it: clients present a token (?token= on
+   * WebSocket, "token" in the WebTransport request) and this decides. The admin token still lets
+   * viewers in. Use the returned revoke(token) to end a token's sessions.
+   */
+  authorize?: Authorize;
+  /**
+   * With `authorize`: at most this many sessions per token for the same action and device; a newer
+   * one replaces the oldest (default 2, enough for a reconnect that overlaps the old session).
+   */
+  maxSessionsPerDevice?: number;
+  /** Publishers sending faster than this (bits per second, averaged over 2 s) lose the excess (default: no limit). */
+  maxPublishBitrate?: number;
+  /** Open WebTransport sessions allowed in total (default 1000) and per client IP (default 100). */
+  maxWebTransportSessions?: number;
+  maxWebTransportSessionsPerIp?: number;
   /** PEM certificate and key for wss:// and WebTransport; otherwise WebTransport uses a generated self-signed one. */
   tls?: { cert: string; key: string };
   /** Names/IPs for the generated certificate (default: localhost and this host's addresses). */
@@ -59,6 +78,7 @@ export async function startRelay(options: RelayServerOptions) {
     autoHost: options.autoHost,
     autoPorts: options.autoPorts,
     mappingsFile: options.mappingsFile,
+    maxBitrate: options.maxPublishBitrate,
     log,
   });
 
@@ -143,13 +163,18 @@ export async function startRelay(options: RelayServerOptions) {
   };
   const server = tls ? createHttpsServer({ cert: tls.cert, key: tls.key }, handler) : createHttpServer(handler);
   // WebSocket upgrades: /watch is for viewers; every other path is a device streaming in.
-  const wss = createRelay({ noServer: true, registry, log });
-  const watch = createWatchServer({ registry, adminToken: options.adminToken, log });
+  const access = new AccessControl({
+    authorize: options.authorize,
+    adminToken: options.adminToken,
+    maxSessionsPerDevice: options.authorize ? (options.maxSessionsPerDevice ?? 2) : options.maxSessionsPerDevice,
+  });
+  const wss = createRelay({ noServer: true, registry, access, log });
+  const watch = createWatchServer({ registry, adminToken: options.adminToken, access, log });
   server.on('upgrade', (req, socket, head) => {
     const target = req.url?.split('?')[0] === WATCH_PATH ? watch : wss;
     target.handleUpgrade(req, socket, head, (ws) => target.emit('connection', ws, req));
   });
-  await new Promise<void>((resolve) => server.listen(options.port, resolve));
+  await new Promise<void>((resolve) => server.listen(options.port, options.host, resolve));
   const port = (server.address() as { port: number }).port;
 
   const wt =
@@ -159,6 +184,10 @@ export async function startRelay(options: RelayServerOptions) {
       cert: wtCert.cert,
       privateKey: wtCert.privateKey,
       registry,
+      adminToken: options.adminToken,
+      access,
+      maxSessions: options.maxWebTransportSessions,
+      maxSessionsPerIp: options.maxWebTransportSessionsPerIp,
       log,
     }));
 
@@ -166,9 +195,14 @@ export async function startRelay(options: RelayServerOptions) {
     port,
     webTransportPort: wt?.address()?.port,
     webTransportPath: WEBTRANSPORT_PATH,
+    webTransportWatchPath: WATCH_PATH,
     certificate: wtCert,
     secure: !!tls,
     registry,
+    /** End a device's live publisher now (default close code 1008); false if it isn't connected. */
+    disconnect: (deviceId: string, code?: number, reason?: string) => registry.disconnect(deviceId, code, reason),
+    /** End every publish and watch session opened with this token (close code 1008); returns how many. */
+    revoke: (token: string) => access.revoke(token),
     close() {
       wt?.close();
       for (const client of [...wss.clients, ...watch.clients]) client.terminate();

@@ -176,3 +176,22 @@ describe('/streams API', () => {
     }
   });
 });
+
+describe('StreamRegistry.disconnect', () => {
+  it('ends a live publisher with the given code; viewers stay subscribed and see it go offline', () => {
+    const r = registry();
+    r.setTarget('dev', '127.0.0.1:9');
+    const statuses: boolean[] = [];
+    r.subscribe('dev', { data() {}, status: (c) => statuses.push(c), end() {} });
+    const closes: number[] = [];
+    r.attach({ deviceId: 'dev', transport: 'test', close: (code) => closes.push(code) });
+    expect(r.disconnect('dev', 1008, 'share stopped')).toBe(true);
+    expect(closes).toEqual([1008]);
+    expect(r.info('dev')?.connected).toBe(false);
+    expect(statuses).toEqual([false, true, false]);
+    expect(r.disconnect('dev')).toBe(false);
+    // It can be forgotten straight away now.
+    r.forget('dev');
+    expect(r.info('dev')).toBeUndefined();
+  });
+});

@@ -1,6 +1,7 @@
 import type { Server as HttpServer } from 'node:http';
 import type { Server as HttpsServer } from 'node:https';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { FORBIDDEN_CLOSE_CODE, type AccessControl } from './grants.js';
 import { clientAddress, type StreamRegistry, type StreamSession } from './streams.js';
 
 /** 7 TS packets: the conventional MPEG-TS-over-UDP datagram size. */
@@ -22,8 +23,15 @@ export interface RelayOptions {
   path?: string;
   /** Device → UDP output routing shared with the WebTransport relay. */
   registry: StreamRegistry;
+  /** Who may publish which device (default: anyone). Clients pass their token as ?token=. */
+  access?: AccessControl;
+  /** Largest WebSocket message a publisher may send (default 1 MiB; ws's own default is 100 MiB). */
+  maxPayload?: number;
   log?: (msg: string) => void;
 }
+
+/** Default largest publisher message: comfortably above one muxed keyframe. */
+export const MAX_PUBLISH_MESSAGE = 1024 * 1024;
 
 export function parseTarget(value: string): RelayTarget {
   const url = new URL(value.includes('://') ? value : `udp://${value}`);
@@ -63,6 +71,18 @@ export class TsDatagramChunker {
   }
 }
 
+/**
+ * Split whole-TS-packet data into parts of at most maxSize bytes, on packet boundaries, for
+ * WebTransport datagrams (which are smaller than the 1316-byte UDP datagrams the relay forwards).
+ */
+export function splitTsDatagram(data: Uint8Array, maxSize: number): Uint8Array[] {
+  const size = Math.max(188, maxSize - (maxSize % 188));
+  if (data.length <= size) return [data];
+  const parts: Uint8Array[] = [];
+  for (let i = 0; i < data.length; i += size) parts.push(data.subarray(i, i + size));
+  return parts;
+}
+
 export function createRelay(options: RelayOptions): WebSocketServer {
   const log = options.log ?? (() => {});
   const wss = new WebSocketServer({
@@ -70,22 +90,37 @@ export function createRelay(options: RelayOptions): WebSocketServer {
     server: options.noServer ? undefined : options.server,
     noServer: options.noServer,
     path: options.path,
+    maxPayload: options.maxPayload ?? MAX_PUBLISH_MESSAGE,
   });
 
   wss.on('connection', (ws: WebSocket, req) => {
     const peer = clientAddress(req.socket.remoteAddress, req.headers['x-forwarded-for']);
+    // Protocol errors (e.g. a message over maxPayload) close the socket; unhandled, they would crash the process.
+    ws.on('error', (err) => log(`publisher ${peer}: ${err.message}`));
     const params = new URL(req.url ?? '/', 'http://relay').searchParams;
+    const deviceId = params.get('device') ?? '';
+    const token = params.get('token') ?? undefined;
+    // Tracked from the moment it is allowed, so revoke() can't miss it.
+    const untrack = options.access
+      ? options.access.admit({ action: 'publish', deviceId, token, peer }, (code, reason) => ws.close(code, reason))
+      : () => {};
+    if (!untrack) {
+      log(`rejecting ${peer} publishing ${deviceId || '(none)'}: forbidden`);
+      ws.close(FORBIDDEN_CLOSE_CODE, 'forbidden');
+      return;
+    }
 
     let session: StreamSession;
     try {
       session = options.registry.attach({
-        deviceId: params.get('device'),
+        deviceId,
         name: params.get('name'),
         transport: 'websocket',
         peer,
         close: (code, reason) => ws.close(code, reason),
       });
     } catch (err) {
+      untrack();
       log(`rejecting ${peer}: ${(err as Error).message}`);
       ws.close(1008, (err as Error).message);
       return;
@@ -97,7 +132,10 @@ export function createRelay(options: RelayOptions): WebSocketServer {
       for (let i = 0; i < buf.length; i += DATAGRAM_SIZE) session.send(buf.subarray(i, i + DATAGRAM_SIZE));
     });
 
-    ws.on('close', () => session.detach());
+    ws.on('close', () => {
+      untrack();
+      session.detach();
+    });
   });
 
   return wss;
