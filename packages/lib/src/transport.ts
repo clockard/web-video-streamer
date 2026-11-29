@@ -94,12 +94,16 @@ export class WebSocketTransport implements Transport {
 /** Close code the relay uses when a newer connection from the same device takes over. */
 export const REPLACED_CLOSE_CODE = 4001;
 
+/** Close code the relay uses when it refuses or revokes access (also its WebSocket policy code). */
+export const FORBIDDEN_CLOSE_CODE = 1008;
+
 /** Build the relay WebSocket URL carrying the device ID (and optional name). */
-export function relayUrl(relay: string, deviceId: string, deviceName?: string): string {
+export function relayUrl(relay: string, deviceId: string, deviceName?: string, token?: string): string {
   const url = new URL(relay, typeof location !== 'undefined' ? location.href : undefined);
   if (url.protocol === 'http:') url.protocol = 'ws:';
   if (url.protocol === 'https:') url.protocol = 'wss:';
   url.searchParams.set('device', deviceId);
   if (deviceName) url.searchParams.set('name', deviceName);
+  if (token) url.searchParams.set('token', token);
   return url.toString();
 }

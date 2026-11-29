@@ -64,6 +64,11 @@ export interface StreamerOptions extends CameraOptions {
    */
   relayUrl?: string;
   /**
+   * Access token for relays that authorize publishers (startRelay's `authorize`). Sent as ?token=
+   * over WebSocket and in the WebTransport request.
+   */
+  token?: string;
+  /**
    * 'auto' (default) uses WebTransport when the browser supports it and webTransportUrl is set,
    * falling back to WebSocket if it cannot connect. 'webtransport' or 'websocket' force one.
    */
@@ -530,6 +535,7 @@ export class Streamer {
             mode: this.options.webTransportMode ?? 'datagram',
             deviceId: this.deviceId,
             deviceName,
+            token: this.options.token,
             serverCertificateHash: this.options.serverCertificateHash,
           },
           events,
@@ -545,7 +551,7 @@ export class Streamer {
     }
 
     if (!wsUrl) throw new Error('relayUrl is required for WebSocket');
-    const ws = new WebSocketTransport(relayUrl(wsUrl, this.deviceId, deviceName), events);
+    const ws = new WebSocketTransport(relayUrl(wsUrl, this.deviceId, deviceName, this.options.token), events);
     await ws.connect();
     return ws;
   }

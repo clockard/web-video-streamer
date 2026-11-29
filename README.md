@@ -391,14 +391,18 @@ curl -s -X PUT localhost:8090/streams/phone-chris -H 'content-type: application/
 
 Browsers (or anything that speaks WebSocket) can watch a device through the relay: connect to `ws(s)://<relay>:<PORT>/watch?device=<id>`, adding `&token=<ADMIN_TOKEN>` when one is set (browsers can't set headers on a WebSocket; `Authorization: Bearer` also works). The relay sends text frames `{"type":"status","connected":true|false}`, first on connect and then whenever the device starts or stops, and binary frames carrying the device's MPEG-TS exactly as sent to its UDP output. A viewer stays attached across the device's reconnects. Unknown devices are refused with close code **4004**, and a wrong token with **1008**. A viewer that can't keep up (more than 1 MB queued) loses data rather than slowing the relay; it resyncs at the next keyframe.
 
-The library plays these streams in the page:
+**Watching over WebTransport.** Viewers can also use the relay's WebTransport port, on the path `/watch` (next to `/stream`, with the same certificate). The page opens a bidirectional control stream and writes one JSON line, `{"device": "<id>", "mode": "datagram" | "stream", "token"?: "<token>"}`. The relay answers `{"ok": true}` and then writes the same `{"type":"status","connected":…}` lines on that stream. The MPEG-TS follows either as datagrams (whole TS packets, split to fit the QUIC datagram size; a lost datagram costs the picture until the next keyframe) or on one unidirectional stream. Refusals write `{"error": "..."}` and close the session with the WebSocket close codes: **4004** for an unknown or forgotten device, **1008** for a missing or wrong token.
+
+The library plays these streams in the page. With `webTransportUrl` set, it watches over WebTransport and falls back to the WebSocket `url`:
 
 ```ts
 import { createPlayer, isPlaybackSupported } from 'web-video-streamer';
 
 button.onclick = () => {
   const player = createPlayer({
-    url: 'wss://relay.example.com:8090/watch?device=phone-chris',
+    url: 'wss://relay.example.com:8090/watch?device=phone-chris', // WebSocket (fallback)
+    webTransportUrl: 'https://relay.example.com:4433/watch',      // optional; device/token come from `url`
+    serverCertificateHash,                                         // from GET /cert-hash, for a self-signed relay
     canvas: document.querySelector('canvas')!,
     audioContext: new AudioContext(), // created in the click, so it may play sound
   });
@@ -408,7 +412,46 @@ button.onclick = () => {
 };
 ```
 
+Player transport options work like the streamer's:
+- `transport`: `'auto'` (the default), `'webtransport'` or `'websocket'`. In `'auto'`, if WebTransport fails to connect, the player warns and stays on WebSocket.
+- `webTransportMode`: `'datagram'` (the default) or `'stream'`.
+- `player.transportKind` and `stats.transport` report the transport in use.
+
 `TsDemuxer` and `decodeSt0601()` are exported for use on their own. Playback needs WebCodecs `VideoDecoder` (`isPlaybackSupported()`). Audio needs `AudioDecoder`; without it the player plays video only and warns. Playback favours latency: the newest decoded frame is drawn on each animation frame and audio plays as it arrives, so audio and video aren't synchronised, and a viewer starts at the next keyframe (≤ 1 s by default).
+
+**Authorizing publishers and viewers.** By default anyone who can reach the relay may publish any device ID (taking over its stream) and watch any device whose ID they know. An application that embeds the relay can decide per token instead:
+
+```ts
+import { startRelay } from 'web-video-streamer-relay';
+
+const relay = await startRelay({
+  port: 8090,
+  host: '127.0.0.1',                 // only reachable through your app's proxy
+  webTransportPort: 4433,
+  allow: ['127.0.0.1:*'],
+  authorize: ({ action, deviceId, token }) => myApp.allows(token, action, deviceId), // 'publish' | 'watch'
+});
+
+relay.revoke(token); // ends that token's publish and watch sessions now (close code 1008)
+relay.disconnect(deviceId); // ends one device's live publisher now (close code 1008)
+```
+
+- **Presenting the token:** clients pass `token` to `createStreamer()` and `createPlayer()`. It goes in `?token=` on WebSocket and in the WebTransport request.
+  - Browsers can't set headers on a WebSocket, so the token ends up in the URL, and reverse proxies and load balancers often write URLs to their access logs. Use short-lived tokens, or leave the query string out of those logs.
+- **Requests without a token:** `authorize` is still called, with `token` undefined. If you allow them, those sessions are untracked: `revoke()` can't end them and `maxSessionsPerDevice` doesn't limit them. Refuse a missing token unless that's what you want.
+- **What is checked:**
+  - every publish (WebSocket ingest and WebTransport `/stream`) and every watch (`/watch` on both transports);
+  - throwing counts as a refusal;
+  - devices the callback refuses are never registered;
+  - the admin token still lets viewers in.
+- **Refusals and revocation** close with **1008**, which the streamer and player treat as final rather than reconnecting.
+- **Tracked from the start:** a session is tracked from the moment it is allowed, so `revoke()` also ends one that is still being set up.
+- **Per-token cap:** with `authorize`, a token keeps at most `maxSessionsPerDevice` (default 2) sessions per action and device. A newer one replaces the oldest (close code 4001), which bounds how much one participant can make the relay send. The streamer and player treat 4001 as final too, so replaced sessions don't reconnect and push out the newer ones.
+
+**Abuse limits.** These apply with or without `authorize`:
+- **Publisher bitrate:** `maxPublishBitrate`, in bits per second averaged over 2 s. Data beyond it is dropped. Off by default.
+- **Message size:** WebSocket publisher messages over 1 MiB, and viewer messages over 4 KB, close the socket (1009).
+- **WebTransport sessions:** the UDP port allows `maxWebTransportSessionsPerIp` sessions per IP (default 100) and `maxWebTransportSessions` in total (default 1000); extra sessions are closed with 1013. A session that hasn't sent its request within 10 s is closed with 1008.
 
 **Certificates.** WebTransport always needs TLS. Without `TLS_CERT`/`TLS_KEY`, the relay generates an ECDSA certificate valid for 13 days at startup. Browsers accept it when the page passes its hash as `serverCertificateHash`; `GET /cert-hash` returns `{"sha256": "..."}`. These certificates may last at most 14 days, so **restart the relay at least every 13 days** (the startup log shows the expiry). For production, use a real certificate.
 

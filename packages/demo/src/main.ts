@@ -380,8 +380,12 @@ function watch(deviceId: string, name?: string) {
   if (input('admin-token').value) params.set('token', input('admin-token').value);
   const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/relay/watch?${params}`;
 
+  // The relay's WebTransport watch endpoint is next to its /stream ingest endpoint.
+  const wtUrl = input('wt-url').value.trim();
   const p = createPlayer({
     url,
+    webTransportUrl: wtUrl ? new URL('/watch', wtUrl).toString() : undefined,
+    serverCertificateHash: certificateHash,
     canvas: $<HTMLCanvasElement>('viewer-canvas'),
     audioContext,
     muted: input('viewer-muted').checked,
@@ -400,7 +404,7 @@ function watch(deviceId: string, name?: string) {
   p.on('error', (err) => log(`Watching ${deviceId}: ${err.message}`, 'error'));
   p.on('stats', (s) => {
     $('v-fps').textContent = `${s.fps} fps`;
-    $('v-bitrate').textContent = `${(s.bitrate / 1000).toFixed(0)} kbps`;
+    $('v-bitrate').textContent = `${(s.bitrate / 1000).toFixed(0)} kbps${s.transport ? ` (${s.transport})` : ''}`;
     $('v-codec').textContent = s.codec ? `${s.codec}${s.width ? ` ${s.width}×${s.height}` : ''}` : '—';
     $('v-audio').textContent = s.audioCodec ? `${s.audioCodec === 'aac' ? 'AAC' : 'Opus'}, ${s.audioFramesDecoded} frames` : 'none';
     $('v-frames').textContent = `${s.framesDecoded} / ${s.framesDropped}`;

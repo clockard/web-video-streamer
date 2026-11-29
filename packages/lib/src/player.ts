@@ -1,6 +1,6 @@
 /**
- * Watch a device's stream from the relay (GET /watch?device=<id> over
- * WebSocket): MPEG-TS is demuxed in the page, video is decoded with WebCodecs
+ * Watch a device's stream from the relay (/watch?device=<id> over WebTransport,
+ * falling back to WebSocket): MPEG-TS is demuxed in the page, video is decoded with WebCodecs
  * and drawn to a canvas, audio is decoded and played through Web Audio, and
  * ST 0601 KLV metadata is decoded and emitted.
  *
@@ -12,12 +12,38 @@ import { decodeSt0601, type St0601Metadata } from './klv/st0601';
 import { audioSpecificConfig, fromAdts, fromOpusTs, sampleRateFromIndex } from './ts/audio';
 import { TsDemuxer, type DemuxedAudioCodec, type DemuxedSample } from './ts/demuxer';
 import { splitNalUnits } from './ts/muxer';
+import { WebSocketWatchSource, WebTransportWatchSource, type WatchSource, type WatchSourceEvents } from './watch-source';
+import { REPLACED_CLOSE_CODE } from './transport';
+import { isWebTransportSupported, RejectedError, type WebTransportMode } from './webtransport';
 
 export type PlayerState = 'connecting' | 'waiting' | 'playing' | 'stopped' | 'error';
 
 export interface PlayerOptions {
-  /** Watch URL, e.g. "wss://host/relay/watch?device=phone-1". */
+  /**
+   * WebSocket watch URL, e.g. "wss://host/relay/watch?device=phone-1". Used directly, or as the
+   * fallback when WebTransport cannot connect.
+   */
   url: string;
+  /**
+   * Access token for relays that check viewers (an admin token, or one the relay's `authorize`
+   * accepts). Sent as ?token= over WebSocket and in the WebTransport request; a ?token= in the
+   * URLs works too.
+   */
+  token?: string;
+  /**
+   * WebTransport watch URL of the relay, e.g. "https://relay.example.com:4433/watch". The device
+   * (and token) are taken from its query if present, otherwise from `url`.
+   */
+  webTransportUrl?: string;
+  /** Base64 SHA-256 of the relay's self-signed WebTransport certificate (the relay's GET /cert-hash). */
+  serverCertificateHash?: string;
+  /**
+   * 'auto' (default): WebTransport when the browser supports it and webTransportUrl is set; if it
+   * cannot connect, WebSocket from then on. 'webtransport' or 'websocket' force one.
+   */
+  transport?: 'auto' | 'webtransport' | 'websocket';
+  /** 'datagram' (default): unreliable, lowest latency. 'stream': reliable and ordered. */
+  webTransportMode?: WebTransportMode;
   canvas: HTMLCanvasElement;
   /** Decode and play audio (default true). */
   audio?: boolean;
@@ -47,6 +73,8 @@ export interface PlayerStats {
   audioCodec?: DemuxedAudioCodec;
   audioFramesDecoded: number;
   bytesReceived: number;
+  /** Connection in use, e.g. "webtransport/datagram" or "websocket". */
+  transport?: string;
 }
 
 interface PlayerEvents {
@@ -59,8 +87,12 @@ interface PlayerEvents {
 
 type Listener<T> = (value: T) => void;
 
-/** Close codes from the relay that mean retrying will not help. */
-const FATAL_CLOSE_CODES = new Set([1008, 4004]);
+/**
+ * Close codes from the relay that mean retrying will not help: 1008 forbidden / revoked, 4004
+ * unknown device, 4001 replaced by a newer session with the same token (reconnecting would just
+ * replace that one in turn).
+ */
+const FATAL_CLOSE_CODES = new Set([1008, 4004, REPLACED_CLOSE_CODE]);
 const RECONNECT_MS = 2000;
 /** Decoded audio is scheduled this far ahead of the audio clock. */
 const AUDIO_LEAD_S = 0.15;
@@ -88,7 +120,10 @@ export class StreamPlayer {
 
   private readonly listeners = new Map<keyof PlayerEvents, Set<Listener<never>>>();
   private readonly ctx2d: CanvasRenderingContext2D;
-  private ws?: WebSocket;
+  private source?: WatchSource;
+  /** Incremented per connection; callbacks from older connections are ignored. */
+  private connection = 0;
+  private webTransportFailed = false;
   private demuxer?: TsDemuxer;
   private stopped = true;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -176,49 +211,107 @@ export class StreamPlayer {
     });
     this.needKeyframe = true;
 
-    const ws = new WebSocket(this.options.url);
-    ws.binaryType = 'arraybuffer';
-    this.ws = ws;
-    ws.onmessage = (e: MessageEvent<ArrayBuffer | string>) => {
-      if (typeof e.data === 'string') {
-        try {
-          const msg = JSON.parse(e.data) as { type?: string; connected?: boolean };
-          if (msg.type === 'status') this.onDeviceStatus(!!msg.connected);
-        } catch {
-          // Ignore malformed control messages.
+    const connection = ++this.connection;
+    const current = () => connection === this.connection && !this.stopped;
+    const events: WatchSourceEvents = {
+      onData: (bytes) => {
+        if (!current()) return;
+        this.stats.bytesReceived += bytes.length;
+        this.windowBytes += bytes.length;
+        this.demuxer?.push(bytes);
+      },
+      onStatus: (connected) => current() && this.onDeviceStatus(connected),
+      onClose: (code, reason) => current() && this.onConnectionClosed(code, reason),
+    };
+    const useSource = (source: WatchSource) => {
+      this.source = source;
+      this.stats.transport = source.kind;
+    };
+
+    const { transport = 'auto', webTransportUrl } = this.options;
+    const tryWebTransport = transport === 'webtransport' || (transport === 'auto' && !!webTransportUrl && isWebTransportSupported() && !this.webTransportFailed);
+    if (!tryWebTransport) {
+      useSource(new WebSocketWatchSource(this.webSocketUrl(), events));
+      return;
+    }
+    if (!webTransportUrl || !isWebTransportSupported()) {
+      this.fail(new Error(webTransportUrl ? 'This browser does not support WebTransport' : 'webTransportUrl is required for WebTransport'));
+      return;
+    }
+    WebTransportWatchSource.open({ ...this.watchTarget(webTransportUrl), mode: this.options.webTransportMode ?? 'datagram', serverCertificateHash: this.options.serverCertificateHash }, events).then(
+      (source) => (current() ? useSource(source) : source.close()),
+      (err: Error & { code?: number }) => {
+        if (!current()) return;
+        // The relay refused for good (token, unknown device): WebSocket would be refused too.
+        if (err instanceof RejectedError && err.code !== undefined && FATAL_CLOSE_CODES.has(err.code)) {
+          this.onConnectionClosed(err.code, err.message);
+          return;
         }
-        return;
-      }
-      const bytes = new Uint8Array(e.data);
-      this.stats.bytesReceived += bytes.length;
-      this.windowBytes += bytes.length;
-      this.demuxer?.push(bytes);
-    };
-    ws.onclose = (e) => {
-      if (this.ws !== ws) return;
-      this.disconnect();
-      if (this.stopped) return;
-      if (FATAL_CLOSE_CODES.has(e.code)) {
-        this.stopped = true;
-        clearInterval(this.statsTimer);
-        this.setState('error');
-        this.emit('error', new Error(e.reason || `relay closed the connection (${e.code})`));
-        return;
-      }
-      if (this.options.reconnect === false) {
-        this.stop();
-        return;
-      }
-      this.emit('warning', `Connection to relay lost${e.reason ? ` (${e.reason})` : ''}; reconnecting`);
-      this.setState('connecting');
-      this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_MS);
-    };
+        // Anything else (no connection, the relay at capacity, a failed setup) may pass: retry.
+        if (transport === 'webtransport') {
+          this.onConnectionClosed(err.code, err.message);
+          return;
+        }
+        // In 'auto', WebSocket from now on. If it was a refusal after all, WebSocket gets the final code.
+        this.webTransportFailed = true;
+        this.emit('warning', `WebTransport unavailable (${err.message}); watching over WebSocket`);
+        useSource(new WebSocketWatchSource(this.webSocketUrl(), events));
+      },
+    );
+  }
+
+  /** Transport in use, e.g. "webtransport/datagram" or "websocket". */
+  get transportKind(): string | undefined {
+    return this.source?.kind;
+  }
+
+  /** The WebSocket watch URL, with the token option added. */
+  private webSocketUrl(): string {
+    if (!this.options.token) return this.options.url;
+    const url = new URL(this.options.url, globalThis.location?.href);
+    url.searchParams.set('token', this.options.token);
+    return url.toString();
+  }
+
+  /** Base URL, device and token for the WebTransport request. */
+  private watchTarget(webTransportUrl: string) {
+    const wt = new URL(webTransportUrl);
+    const ws = new URL(this.options.url, globalThis.location?.href);
+    const param = (name: string) => wt.searchParams.get(name) ?? ws.searchParams.get(name) ?? undefined;
+    const deviceId = param('device') ?? '';
+    const token = this.options.token ?? param('token');
+    wt.search = '';
+    return { url: wt.toString(), deviceId, token };
+  }
+
+  private onConnectionClosed(code: number | undefined, reason: string) {
+    this.disconnect();
+    if (this.stopped) return;
+    if (code !== undefined && FATAL_CLOSE_CODES.has(code)) {
+      this.fail(new Error(reason || `relay closed the connection (${code})`));
+      return;
+    }
+    if (this.options.reconnect === false) {
+      this.stop();
+      return;
+    }
+    this.emit('warning', `Connection to relay lost${reason ? ` (${reason})` : ''}; reconnecting`);
+    this.setState('connecting');
+    this.reconnectTimer = setTimeout(() => this.connect(), RECONNECT_MS);
+  }
+
+  private fail(err: Error) {
+    this.disconnect();
+    this.stopped = true;
+    clearInterval(this.statsTimer);
+    this.setState('error');
+    this.emit('error', err);
   }
 
   private disconnect() {
-    const ws = this.ws;
-    this.ws = undefined;
-    if (ws && ws.readyState <= WebSocket.OPEN) ws.close();
+    this.connection++;
+    this.source?.close();
+    this.source = undefined;
     this.demuxer = undefined;
     this.closeVideo();
     this.closeAudio();
