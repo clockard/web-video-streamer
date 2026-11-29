@@ -184,6 +184,10 @@ Options (`StreamerOptions`):
 | `audioEnabled`, `videoEnabled` | `true`, `true` | Start muted / with the camera off. `setAudioEnabled()` / `setVideoEnabled()` change it live; the encoders keep running (silence / black frames) so viewers stay connected, and the setting survives camera switches |
 | `releaseCameraWhenOff` | `false` | While the camera is off, release it: its light goes off and other apps can use it. Tiny generated black frames keep the stream and its viewers going: 160×90, 1 fps, a keyframe every 2 s, about 1–2 kbit/s. Turning it on reopens it at full size. `setVideoEnabled()` returns a promise that rejects, leaving the camera off, if it can't be reopened. Starting with the camera off doesn't open it at all |
 | `dropAudioWhenMuted` | `false` | While muted, send no audio at all instead of encoded silence, which saves about 15–40 kbit/s per muted stream. Receivers simply get no audio until unmuted |
+| `mediaStream` | – | Stream this `MediaStream` (e.g. from `getDisplayMedia()`) instead of opening the camera and microphone. Camera options and `setCamera()` don't apply; the streamer stops its tracks on `stop()` |
+| `minFps` | off | Re-encode the last frame when the source delivers fewer frames per second than this, so keyframes keep coming on a still screen capture |
+| `maxSize` | – | Encode at most this size (`{ width, height }`), scaling larger frames down with the aspect ratio kept |
+| `contentHint` | – | `'detail'` / `'text'` for screen content (favours sharpness), `'motion'` for video; set on the track and passed to the encoder |
 | `keyframeIntervalMs` | 1000 | IDR interval |
 | `maxQueueMs` | 500 | Latency bound: frames are skipped while more than this much video is waiting to be sent |
 | `sensors` | `true` | Use geolocation, motion sensors and a lens photo for the KLV. `false` skips them (no location or motion permission prompts, no photo), e.g. for video calls; KLV then carries only time, camera name and a default FOV |
@@ -256,6 +260,29 @@ Audio is on by default. The stream carries **AAC-LC** where the browser can enco
 Audio never stops the stream. If the browser has no WebCodecs `AudioEncoder` (e.g. older iOS Safari), the microphone is refused or missing, or neither codec can be configured, a `warning` event says why and the stream carries video only. The same happens if audio fails mid-stream. With `audio: false` the microphone is never requested. Samples are timestamped by sample count on the stream clock, so audio stays continuous and in sync with video. Audio packets start with the first video frame, so a receiver always sees PAT/PMT and a keyframe first. The preview `<video>` stays muted, so there is no feedback.
 
 Integrations upgrading from 0.2 now get a microphone permission prompt unless they set `audio: false`.
+
+## Screen sharing
+
+Pass a screen capture as `mediaStream`. Screen captures only produce frames when something changes, so set `minFps`: viewers who start watching during a still picture then still get a keyframe. Keep the size within H.264 level 4.0 (1920×1080) with `maxSize`.
+
+```ts
+const screen = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { max: 15 } }, audio: false });
+const streamer = createStreamer({
+  relayUrl: 'wss://relay.example.com:8090',
+  deviceId: 'presenter-screen',
+  mediaStream: screen,
+  audio: false,
+  contentHint: 'detail',
+  maxSize: { width: 1920, height: 1080 },
+  fps: 15,
+  minFps: 1,
+  keyframeIntervalMs: 2000,
+  bitrate: 2_500_000,
+  sensors: false,
+});
+await streamer.start();
+screen.getVideoTracks()[0].addEventListener('ended', () => streamer.stop()); // the browser's "Stop sharing"
+```
 
 ## Microphones and audio levels
 
