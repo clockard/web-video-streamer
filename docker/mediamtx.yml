@@ -1,0 +1,71 @@
+# MediaMTX configuration for receiving web-video-streamer's MoQ output
+# (Output: MediaMTX in the demo, or output: 'moq' in the library).
+# Used by ../compose.yaml. Tested with MediaMTX v1.21.3.
+#
+# Anything not set here keeps MediaMTX's default. Any key can also be
+# overridden with an environment variable: MTX_<KEY IN UPPER CASE>,
+# e.g. MTX_WEBRTCADDITIONALHOSTS=192.168.1.50.
+
+logLevel: info
+
+# Media over QUIC: where the browser publishes.
+#   TCP 8892: HTTP/2. Serves the certificate fingerprint the page pins, plus
+#             MediaMTX's own MoQ viewer at https://<host>:8892/<path>/
+#   UDP 8892: HTTP/3 / WebTransport. The stream itself.
+moq: true
+moqHTTP2Address: :8892
+moqHTTP3Address: :8892
+moqQUICAddress: :8893
+# Generated on start: a short-lived self-signed certificate. The page fetches its
+# fingerprint from https://<host>:8892/<path>/fingerprint and pins it, so no trusted
+# certificate is needed. (A long-lived certificate cannot be pinned this way:
+# with one, use a publicly trusted certificate and moqFingerprintUrl: false.)
+moqServerKey: auto.key
+moqServerCert: auto.crt
+# The streaming page is on another origin (e.g. the demo on :5173), and it fetches
+# the fingerprint cross-origin. Narrow this to that origin if you like.
+moqAllowOrigins: ['*']
+
+# Ways to watch.
+# RTSP: rtsp://<host>:8554/<path>. TCP only, so no extra UDP ports are needed in Docker.
+rtsp: true
+rtspTransports: [tcp]
+rtspAddress: :8554
+# HLS: http://<host>:8888/<path>/
+hls: true
+hlsAddress: :8888
+# WebRTC: http://<host>:8889/<path>/. Needs H.264 + Opus (Opus is what Linux
+# Chromium sends; Chrome on Android/macOS sends AAC, which WebRTC cannot play).
+# In Docker, set MTX_WEBRTCADDITIONALHOSTS to the host's LAN IP (see compose.yaml).
+webrtc: true
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+
+# Not used here.
+rtmp: false
+srt: false
+api: false
+metrics: false
+pprof: false
+playback: false
+
+# The default authentication applies: anyone may publish and read any path.
+# To require a publisher login (in the demo: MediaMTX user / password), replace it with e.g.:
+#
+# authInternalUsers:
+#   - user: publisher
+#     pass: change-me
+#     ips: []
+#     permissions:
+#       - action: publish
+#   - user: any
+#     pass:
+#     ips: []
+#     permissions:
+#       - action: read
+#
+# (Basic auth over HTTPS: the fingerprint request and PUBLISH both carry it.)
+
+# Accept a stream on any path: the demo publishes to the path named by its device ID.
+paths:
+  all_others:
