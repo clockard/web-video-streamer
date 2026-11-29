@@ -142,6 +142,26 @@ export interface StreamerOptions extends CameraOptions {
   platformDesignation?: string;
   /** Element to show the camera preview in; also used as the frame source where needed. */
   videoElement?: HTMLVideoElement;
+  /**
+   * Stream this instead of opening the camera and microphone, e.g. a screen capture from
+   * getDisplayMedia(). Its first video track is encoded, and its audio track if it has one (and
+   * `audio` isn't false). The streamer stops its tracks on stop(). Camera options (cameraId,
+   * facingMode, width, height) and setCamera() don't apply.
+   */
+  mediaStream?: MediaStream;
+  /**
+   * Re-encode the last frame when the source delivers fewer frames per second than this. Screen
+   * captures only produce frames when something changes; this keeps keyframes coming (every
+   * keyframeIntervalMs) so a viewer who joins during a still picture gets it. Default: off.
+   */
+  minFps?: number;
+  /** Encode at most this size, scaling larger frames down (keeping the aspect ratio), e.g. 1920x1080. */
+  maxSize?: { width: number; height: number };
+  /**
+   * What the video is: 'detail' or 'text' (screen content: favour sharpness) or 'motion'. Set on
+   * the video track and passed to the encoder where supported.
+   */
+  contentHint?: 'detail' | 'text' | 'motion';
 }
 
 export type StreamerState = 'idle' | 'initializing' | 'streaming' | 'reconnecting' | 'stopped' | 'error';
@@ -316,6 +336,9 @@ export class Streamer {
           fps: this.options.fps,
           keyframeIntervalMs: this.options.keyframeIntervalMs,
           maxQueueMs: this.options.maxQueueMs,
+          minFps: this.options.minFps,
+          maxSize: this.options.maxSize,
+          contentHint: this.options.contentHint,
         },
         (frame) => {
           this.videoStarted = true;
@@ -393,7 +416,7 @@ export class Streamer {
     this.videoOn = enabled;
     this.applyEnabled();
     this.emit('media', { audio: this.audioOn, video: this.videoOn });
-    if (!this.options.releaseCameraWhenOff) return Promise.resolve();
+    if (!this.options.releaseCameraWhenOff || this.options.mediaStream) return Promise.resolve();
     // Release the camera, or open it again, one change at a time.
     this.cameraChange = this.cameraChange
       .catch(() => {})
@@ -475,8 +498,22 @@ export class Streamer {
     return audio === true ? {} : audio;
   }
 
-  /** Open camera and microphone. A requested camera that doesn't exist falls back to the default one. */
+  /** Open camera and microphone (or use the given mediaStream). A requested camera that doesn't exist falls back to the default one. */
   private async openMedia(audio: AudioOptions | undefined): Promise<MediaStream> {
+    const external = this.options.mediaStream;
+    if (external) {
+      if (!external.getVideoTracks()[0]) throw new Error('mediaStream has no video track');
+      const hint = this.options.contentHint;
+      if (hint) external.getVideoTracks().forEach((t) => (t.contentHint = hint));
+      return external;
+    }
+    const camera = await this.openDefaultMedia(audio);
+    const hint = this.options.contentHint;
+    if (hint) camera.getVideoTracks().forEach((t) => (t.contentHint = hint));
+    return camera;
+  }
+
+  private async openDefaultMedia(audio: AudioOptions | undefined): Promise<MediaStream> {
     // Starting with the camera off and released: don't open it at all, just the microphone.
     if (this.options.releaseCameraWhenOff && !this.videoOn) {
       let stream = new MediaStream();
@@ -538,6 +575,10 @@ export class Streamer {
    * the new one cannot be opened.
    */
   async setMicrophone(microphoneId?: string): Promise<void> {
+    if (this.options.mediaStream) {
+      this.emit('warning', 'setMicrophone() does nothing while streaming an external mediaStream');
+      return;
+    }
     if (this.options.audio === false) {
       this.emit('warning', 'setMicrophone() does nothing: audio is off for this streamer');
       return;
@@ -611,6 +652,10 @@ export class Streamer {
    * cannot be opened.
    */
   async setCamera(selection: CameraSelection): Promise<void> {
+    if (this.options.mediaStream) {
+      this.emit('warning', 'setCamera() does nothing while streaming an external mediaStream');
+      return;
+    }
     const previous = this.switching;
     const run = (async () => {
       await previous?.catch(() => {});

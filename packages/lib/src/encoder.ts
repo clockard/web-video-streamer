@@ -20,6 +20,19 @@ export interface EncoderOptions {
    * slow uplink instead of growing. Default 500.
    */
   maxQueueMs?: number;
+  /** Re-encode the last frame when fewer than this many arrive per second (screen captures). */
+  minFps?: number;
+  /** Largest encoded size; bigger frames are scaled down, keeping the aspect ratio. */
+  maxSize?: { width: number; height: number };
+  /** Passed to the encoder as VideoEncoderConfig.contentHint where supported. */
+  contentHint?: string;
+}
+
+/** `width` x `height` scaled down (never up) to fit in `max`, keeping the aspect ratio. */
+export function fitSize(width: number, height: number, max?: { width: number; height: number }): { width: number; height: number } {
+  if (!max || (width <= max.width && height <= max.height)) return { width, height };
+  const scale = Math.min(max.width / width, max.height / height);
+  return { width: Math.max(2, Math.round(width * scale)), height: Math.max(2, Math.round(height * scale)) };
 }
 
 export interface EncodedFrame {
@@ -70,6 +83,13 @@ export class FrameEncoder {
   private readonly pacer: FramePacer;
   private stopSource?: () => void;
   private video?: HTMLVideoElement;
+  /** The last frame from the source, kept for minFps repeats. */
+  private lastFrame?: VideoFrame;
+  /** When the source last delivered a frame (ms, performance.now()). */
+  private lastSourceFrameAt = 0;
+  private repeatTimer?: ReturnType<typeof setInterval>;
+  /** Canvas that frames larger than maxSize are drawn into at the encoded size. */
+  private scaler?: { canvas: OffscreenCanvas; ctx: OffscreenCanvasRenderingContext2D };
 
   constructor(
     private track: MediaStreamTrack,
@@ -94,6 +114,20 @@ export class FrameEncoder {
     this.running = true;
     this.video = video;
     this.stopSource = hasTrackProcessor() ? this.readTrack() : this.readVideoElement(video);
+    const minFps = this.options.minFps;
+    if (minFps && minFps > 0) {
+      const periodMs = 1000 / minFps;
+      this.repeatTimer = setInterval(() => {
+        if (!this.running || this.busy || !this.lastFrame) return;
+        if (performance.now() - this.lastSourceFrameAt < periodMs) return;
+        void this.handleFrame(this.lastFrame, true);
+      }, Math.max(50, periodMs / 2));
+    }
+  }
+
+  private releaseLastFrame() {
+    this.lastFrame?.close();
+    this.lastFrame = undefined;
   }
 
   /**
@@ -115,6 +149,7 @@ export class FrameEncoder {
    */
   setTrack(track: MediaStreamTrack): void {
     this.stopSource?.();
+    this.releaseLastFrame();
     this.track = track;
     this.forceKeyframe = true;
     if (this.running) this.stopSource = hasTrackProcessor() ? this.readTrack() : this.readVideoElement(this.video);
@@ -158,7 +193,9 @@ export class FrameEncoder {
 
   async stop(): Promise<void> {
     this.running = false;
+    clearInterval(this.repeatTimer);
     this.stopSource?.();
+    this.releaseLastFrame();
     if (this.encoder && this.encoder.state !== 'closed') {
       try {
         await this.encoder.flush();
@@ -170,7 +207,9 @@ export class FrameEncoder {
     }
   }
 
-  private async handleFrame(source: VideoFrame | HTMLVideoElement) {
+  /** `repeat`: re-encoding the last frame (minFps) rather than a new one from the source. */
+  private async handleFrame(source: VideoFrame | HTMLVideoElement, repeat = false) {
+    if (!repeat) this.lastSourceFrameAt = performance.now();
     // Skip frames that arrive while a previous one is still (re)configuring the encoder.
     if (this.busy) {
       this.dropped++;
@@ -183,7 +222,12 @@ export class FrameEncoder {
     let frame: VideoFrame | undefined;
     try {
       frame = new VideoFrame(source, { timestamp });
-      await this.ensureEncoder(frame.displayWidth, frame.displayHeight);
+      if (this.options.minFps && !repeat) {
+        this.releaseLastFrame();
+        this.lastFrame = frame.clone();
+      }
+      const size = fitSize(frame.displayWidth, frame.displayHeight, this.options.maxSize);
+      await this.ensureEncoder(size.width, size.height);
       const encoder = this.encoder!;
       const maxQueued = Math.max(MIN_QUEUE_BYTES, ((this.config?.bitrate ?? 0) / 8) * ((this.options.maxQueueMs ?? 500) / 1000));
       if (encoder.encodeQueueSize > 2 || this.queuedBytes() > maxQueued) {
@@ -196,13 +240,38 @@ export class FrameEncoder {
         this.forceKeyframe = false;
         this.lastKeyframeUs = timestamp;
       }
-      encoder.encode(frame, { keyFrame });
+      const input = this.scaleToConfig(frame, timestamp);
+      try {
+        encoder.encode(input, { keyFrame });
+      } finally {
+        if (input !== frame) input.close();
+      }
     } catch (err) {
       this.onError(err as Error);
     } finally {
       frame?.close();
       this.busy = false;
     }
+  }
+
+  /**
+   * The frame at the configured size. Frames bigger than maxSize are scaled down here rather than
+   * left to the encoder: not every WebCodecs implementation scales frames that don't match its
+   * configuration. A 1-pixel difference (trimming to even dimensions) is left to the encoder, as before.
+   */
+  private scaleToConfig(frame: VideoFrame, timestamp: number): VideoFrame {
+    const config = this.config!;
+    const { width, height } = config;
+    if (frame.displayWidth - width <= 1 && frame.displayHeight - height <= 1) return frame;
+    if (typeof OffscreenCanvas === 'undefined') return frame;
+    if (!this.scaler || this.scaler.canvas.width !== width || this.scaler.canvas.height !== height) {
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return frame;
+      this.scaler = { canvas, ctx };
+    }
+    this.scaler.ctx.drawImage(frame, 0, 0, width, height);
+    return new VideoFrame(this.scaler.canvas, { timestamp });
   }
 
   /** (Re)configure when the frame size changes, e.g. when the phone rotates. */
@@ -220,6 +289,7 @@ export class FrameEncoder {
       framerate: this.fps,
       latencyMode: 'realtime' as const,
       avc: { format: 'annexb' as const },
+      ...(this.options.contentHint ? { contentHint: this.options.contentHint } : {}),
     };
     let config: VideoEncoderConfig | undefined;
     const profiles = this.baselineOnly ? PROFILES.slice(-1) : PROFILES;
