@@ -7,7 +7,7 @@
  * latency, losses show as glitches until the next keyframe) or on one
  * unidirectional stream (reliable and ordered; delay can grow on bad links).
  */
-import { REPLACED_CLOSE_CODE, type Transport, type TransportEvents } from './transport';
+import { FORBIDDEN_CLOSE_CODE, REPLACED_CLOSE_CODE, type Transport, type TransportEvents } from './transport';
 
 export type WebTransportMode = 'datagram' | 'stream';
 
@@ -15,6 +15,8 @@ export interface WebTransportTransportOptions {
   mode: WebTransportMode;
   deviceId: string;
   deviceName?: string;
+  /** Access token for relays that authorize publishers. */
+  token?: string;
   /** Base64 SHA-256 of a self-signed relay certificate (serverCertificateHashes). */
   serverCertificateHash?: string;
   connectTimeoutMs?: number;
@@ -117,8 +119,8 @@ export class WebTransportTransport implements Transport {
       await withTimeout(wt.ready, timeout, 'WebTransport connection');
       const control = await wt.createBidirectionalStream();
       const writer = control.writable.getWriter();
-      const { deviceId: device, deviceName: name, mode } = this.options;
-      await writer.write(new TextEncoder().encode(`${JSON.stringify({ device, name, mode })}\n`));
+      const { deviceId: device, deviceName: name, mode, token } = this.options;
+      await writer.write(new TextEncoder().encode(`${JSON.stringify({ device, name, mode, ...(token ? { token } : {}) })}\n`));
       const reply = await withTimeout(readJsonLine(control.readable.getReader()), timeout, 'relay reply');
       if (!reply.ok) throw new RejectedError(reply.error ?? 'rejected by relay');
 
@@ -150,8 +152,8 @@ export class WebTransportTransport implements Transport {
         if (this.closed || this.wt !== wt) return;
         const close = info as WebTransportCloseInfo | undefined;
         const reason = close?.reason || 'connection lost';
-        // A newer connection from this device took over: don't fight it.
-        if (close?.closeCode === REPLACED_CLOSE_CODE) {
+        // A newer connection from this device took over, or the relay revoked access: don't retry.
+        if (close?.closeCode === REPLACED_CLOSE_CODE || close?.closeCode === FORBIDDEN_CLOSE_CODE) {
           this.events.onClose(reason);
           return;
         }
@@ -188,7 +190,7 @@ async function readJsonLine(reader: ReadableStreamDefaultReader<Uint8Array>): Pr
   return JSON.parse(text.split('\n')[0] || '{}');
 }
 
-function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
