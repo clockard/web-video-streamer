@@ -151,6 +151,9 @@ button.onclick = () => streamer.start();          // call from a user gesture (i
 streamer.setFrameRate(15);                         // max fps; extra camera frames are skipped
 streamer.setBitrate(1_500_000);                    // bits/s; undefined = automatic. Forces a keyframe.
 streamer.setFootprintOptions({ heightAboveGround: 3, maxRange: 500 });
+streamer.setAudioEnabled(false);                   // mute: the stream carries silence (emits 'media')
+streamer.setVideoEnabled(false);                   // camera off: the stream carries black frames (emits 'media')
+streamer.audioEnabled; streamer.videoEnabled;      // current state
 streamer.snapshot();                               // latest position, pose, FOV and footprint (for maps/overlays)
 streamer.transportKind;                            // e.g. "webtransport/datagram", "websocket" or "moq"
 streamer.deviceId;                                 // the ID the relay routes by
@@ -178,8 +181,12 @@ Options (`StreamerOptions`):
 | `fps` | 30 | Camera rate request and encoded frame-rate limit (`setFrameRate()` to change live) |
 | `bitrate` | ~0.1 bit/pixel·frame | H.264 bitrate, bits/s (`setBitrate()` to change live) |
 | `audio` | `true` | Microphone audio: `true`, `false` (video only, no microphone prompt), or `{ bitrate, channels, sampleRate, microphoneId, constraints }`. Bitrate defaults to 64 kbps (AAC) / 48 kbps (Opus), channels to 1; `constraints` are extra `MediaTrackConstraints` such as `echoCancellation`. See [Audio](#audio) |
+| `audioEnabled`, `videoEnabled` | `true`, `true` | Start muted / with the camera off. `setAudioEnabled()` / `setVideoEnabled()` change it live; the encoders keep running (silence / black frames) so viewers stay connected, and the setting survives camera switches |
+| `releaseCameraWhenOff` | `false` | While the camera is off, release it: its light goes off and other apps can use it. Tiny generated black frames keep the stream and its viewers going: 160×90, 1 fps, a keyframe every 2 s, about 1–2 kbit/s. Turning it on reopens it at full size. `setVideoEnabled()` returns a promise that rejects, leaving the camera off, if it can't be reopened. Starting with the camera off doesn't open it at all |
+| `dropAudioWhenMuted` | `false` | While muted, send no audio at all instead of encoded silence, which saves about 15–40 kbit/s per muted stream. Receivers simply get no audio until unmuted |
 | `keyframeIntervalMs` | 1000 | IDR interval |
 | `maxQueueMs` | 500 | Latency bound: frames are skipped while more than this much video is waiting to be sent |
+| `sensors` | `true` | Use geolocation, motion sensors and a lens photo for the KLV. `false` skips them (no location or motion permission prompts, no photo), e.g. for video calls; KLV then carries only time, camera name and a default FOV |
 | `klvIntervalMs` | 1000 | KLV insertion interval |
 | `fovOverride` | — | `{ horizontal, vertical }` degrees; skips estimation |
 | `calibrationPhoto` | — | Blob/File from the native camera for FOV EXIF |
@@ -249,6 +256,22 @@ Audio is on by default. The stream carries **AAC-LC** where the browser can enco
 Audio never stops the stream. If the browser has no WebCodecs `AudioEncoder` (e.g. older iOS Safari), the microphone is refused or missing, or neither codec can be configured, a `warning` event says why and the stream carries video only. The same happens if audio fails mid-stream. With `audio: false` the microphone is never requested. Samples are timestamped by sample count on the stream clock, so audio stays continuous and in sync with video. Audio packets start with the first video frame, so a receiver always sees PAT/PMT and a keyframe first. The preview `<video>` stays muted, so there is no feedback.
 
 Integrations upgrading from 0.2 now get a microphone permission prompt unless they set `audio: false`.
+
+## Microphones and audio levels
+
+```ts
+import { listMicrophones } from 'web-video-streamer';
+
+const mics = await listMicrophones();          // [{ id, label }]; labels appear once permission is granted
+await streamer.setMicrophone(mics[1].id);      // switch live (or before start); undefined = the default microphone
+streamer.on('microphone', (m) => console.log(m.label));
+
+streamer.audioLevel;  // 0..1, your microphone (0 while muted)
+player.audioLevel;    // 0..1, what a StreamPlayer is receiving (regardless of setMuted)
+```
+
+- **Live switching:** `setMicrophone()` doesn't interrupt the stream. The encoder carries on, reconfigured if the new microphone's sample rate differs, and players reset their decoder. The mute state carries over. If the new microphone can't be opened, it rejects and keeps the current one. Before `start()`, the choice applies at the next start.
+- **Levels:** the levels are a smoothed RMS, rising at once and halving every 150 ms, so they fall to 0 within about a second of silence. They suit "who is speaking" indicators. `LevelMeter` and `rms` are exported for your own metering.
 
 ## Cameras
 

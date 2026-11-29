@@ -9,6 +9,7 @@
  * Media over QUIC server such as MediaMTX, without the relay and without KLV.
  */
 import {
+  blackVideoTrack,
   cameraLabel,
   isMissingCameraError,
   openCamera,
@@ -19,7 +20,7 @@ import {
   type CameraSelection,
 } from './camera';
 import { FrameEncoder, isEncodingSupported } from './encoder';
-import { audioConstraints, AudioEncoderPipeline, isAudioEncodingSupported, type AudioOptions } from './audio';
+import { audioConstraints, AudioEncoderPipeline, isAudioEncodingSupported, type AudioOptions, type MicrophoneInfo } from './audio';
 import { StreamClock } from './clock';
 import {
   fovFromPhotoInfo,
@@ -94,11 +95,33 @@ export interface StreamerOptions extends CameraOptions {
    * stream carries video only.
    */
   audio?: boolean | AudioOptions;
+  /** Start with the microphone muted when false (default true). See setAudioEnabled. */
+  audioEnabled?: boolean;
+  /** Start with the camera off (black frames) when false (default true). See setVideoEnabled. */
+  videoEnabled?: boolean;
+  /**
+   * While the camera is off, release it (its light goes off, and other apps can use it): the stream
+   * carries generated black frames instead, and turning the camera on reopens it. Default false:
+   * the camera stays open and its track is just disabled (switching back on is instant).
+   */
+  releaseCameraWhenOff?: boolean;
+  /**
+   * While muted, send no audio at all instead of encoded silence (saves ~15–40 kbit/s per muted
+   * stream; receivers just get no audio until unmuted). Default false.
+   */
+  dropAudioWhenMuted?: boolean;
   /** Video bitrate in bits per second (default scales with resolution). */
   bitrate?: number;
   keyframeIntervalMs?: number;
   /** Skip frames while more than this much video (ms at the current bitrate) is waiting to be sent. Default 500. */
   maxQueueMs?: number;
+  /**
+   * Use location, motion sensors and a lens photo for the KLV metadata (default true). false skips
+   * them, with no location or motion-sensor permission prompt and no photo, for uses that don't
+   * need where the camera is or points (e.g. video calls); KLV then carries the time, camera
+   * name and a default FOV.
+   */
+  sensors?: boolean;
   /** How often KLV metadata is inserted (default 1000 ms). */
   klvIntervalMs?: number;
   /** Fixed FOV in degrees for the video frame; skips photo-based estimation. */
@@ -163,9 +186,21 @@ interface StreamerEvents {
   stats: StreamStats;
   error: Error;
   warning: string;
+  /** Microphone / camera enabled state: emitted when setAudioEnabled or setVideoEnabled changes it. */
+  media: MediaEnabledState;
+  /** The microphone in use: after each switch (setMicrophone). */
+  microphone: MicrophoneInfo;
+}
+
+export interface MediaEnabledState {
+  audio: boolean;
+  video: boolean;
 }
 
 type Listener<T> = (value: T) => void;
+
+/** What stands in for a released camera: tiny black frames, rarely (see Streamer.standIn). */
+const STAND_IN = { width: 160, height: 90, fps: 1, keyframeIntervalMs: 2000 };
 
 export class Streamer {
   state: StreamerState = 'idle';
@@ -185,9 +220,22 @@ export class Streamer {
   /** Lens data per camera ID: each camera of a multi-camera phone has its own focal length. */
   private readonly lensByCamera = new Map<string, { info: PhotoInfo; source: FovSource }>();
   private switching?: Promise<void>;
+  /** The microphone switch in progress (setMicrophone), so switches run one at a time. */
+  private micSwitching?: Promise<void>;
   private frameSize = { width: 0, height: 0 };
   private videoStarted = false;
   private readonly devicePersistent: boolean;
+  private audioOn: boolean;
+  private videoOn: boolean;
+  /**
+   * The black-frame source standing in for a released camera (releaseCameraWhenOff). It only has
+   * to keep the stream valid, so it is as cheap as one gets: tiny frames, one a second, with a
+   * keyframe every couple of seconds (so someone who starts watching meanwhile still gets the
+   * stream's details, and its audio, quickly).
+   */
+  private standIn?: { track: MediaStreamTrack; stop: () => void };
+  /** Serializes camera release / reopen. */
+  private cameraChange: Promise<void> = Promise.resolve();
 
   private readonly options: StreamerOptions;
 
@@ -197,6 +245,8 @@ export class Streamer {
     const device = options.deviceId ? { id: options.deviceId, persistent: true } : getDeviceId();
     this.deviceId = device.id;
     this.devicePersistent = device.persistent;
+    this.audioOn = options.audioEnabled ?? true;
+    this.videoOn = options.videoEnabled ?? true;
   }
 
   on<K extends keyof StreamerEvents>(event: K, listener: Listener<StreamerEvents[K]>): () => void {
@@ -216,7 +266,8 @@ export class Streamer {
   async start(): Promise<void> {
     if (this.state === 'initializing' || this.state === 'streaming') return;
     // Must run before the first await to keep the user-gesture activation on iOS.
-    const orientationPermission = requestOrientationPermission();
+    const useSensors = this.options.sensors !== false;
+    const orientationPermission = useSensors ? requestOrientationPermission() : Promise.resolve(true);
     this.setState('initializing');
     this.videoStarted = false;
     if (!this.devicePersistent) {
@@ -232,6 +283,7 @@ export class Streamer {
 
       const audioOptions = this.audioOptions();
       this.stream = await this.openMedia(audioOptions);
+      this.applyEnabled();
       const track = this.stream.getVideoTracks()[0];
       if (this.options.videoElement) {
         this.options.videoElement.srcObject = this.stream;
@@ -243,8 +295,10 @@ export class Streamer {
       if (!(await orientationPermission)) {
         this.emit('warning', 'Motion sensor permission was not granted; pointing direction may be unavailable');
       }
-      this.sensors = new SensorTracker({ declination: this.options.declination });
-      this.sensors.start((err) => this.emit('warning', err.message));
+      if (useSensors) {
+        this.sensors = new SensorTracker({ declination: this.options.declination });
+        this.sensors.start((err) => this.emit('warning', err.message));
+      }
 
       this.lensByCamera.clear();
       await this.initFov(track, true);
@@ -271,12 +325,14 @@ export class Streamer {
         () => this.sink?.bufferedAmount ?? 0,
         clock,
       );
+      if (this.standIn) this.encoder.setKeyframeInterval(STAND_IN.keyframeIntervalMs);
       this.encoder.onFrameSize = (width, height) => {
         this.frameSize = { width, height };
         const current = this.videoTrack;
         if (current) this.updateFov(current);
       };
       await this.encoder.start(this.options.videoElement);
+      this.applyAudioPause();
       this.audio?.start();
 
       this.timers.push(setInterval(() => this.sendMetadata(), this.options.klvIntervalMs ?? 1000));
@@ -289,6 +345,8 @@ export class Streamer {
   }
 
   async stop(): Promise<void> {
+    this.standIn?.stop();
+    this.standIn = undefined;
     this.timers.splice(0).forEach(clearInterval);
     await Promise.all([this.encoder?.stop(), this.audio?.stop()]);
     this.sink?.close();
@@ -298,6 +356,107 @@ export class Streamer {
     this.encoder = this.audio = this.sink = this.sensors = undefined;
     this.stream = undefined;
     if (this.state !== 'error') this.setState('stopped');
+  }
+
+  /** False while the microphone is muted: the stream carries silence. */
+  get audioEnabled(): boolean {
+    return this.audioOn;
+  }
+
+  /** False while the camera is off: the stream carries black frames. */
+  get videoEnabled(): boolean {
+    return this.videoOn;
+  }
+
+  /**
+   * Mute (false) or unmute (true) the microphone. The audio encoder keeps running and sends
+   * silence, so viewers stay connected. May be called before start; survives camera switches.
+   */
+  setAudioEnabled(enabled: boolean): void {
+    if (this.audioOn === enabled) return;
+    this.audioOn = enabled;
+    this.applyEnabled();
+    this.applyAudioPause();
+    this.emit('media', { audio: this.audioOn, video: this.videoOn });
+  }
+
+  private applyAudioPause() {
+    this.audio?.setPaused(!!this.options.dropAudioWhenMuted && !this.audioOn);
+  }
+
+  /**
+   * Turn the camera off (false) or on (true). The video encoder keeps running and sends black
+   * frames, so viewers stay connected. May be called before start; survives camera switches.
+   */
+  setVideoEnabled(enabled: boolean): Promise<void> {
+    if (this.videoOn === enabled) return this.cameraChange;
+    this.videoOn = enabled;
+    this.applyEnabled();
+    this.emit('media', { audio: this.audioOn, video: this.videoOn });
+    if (!this.options.releaseCameraWhenOff) return Promise.resolve();
+    // Release the camera, or open it again, one change at a time.
+    this.cameraChange = this.cameraChange
+      .catch(() => {})
+      .then(() => (this.videoOn ? this.reopenCamera() : this.releaseCamera()))
+      .catch((err: Error) => {
+        this.emit('warning', `Could not turn the camera ${this.videoOn ? 'on' : 'off'}: ${err.message}`);
+        if (this.videoOn) {
+          // Couldn't reopen it: report the camera as off again.
+          this.videoOn = false;
+          this.applyEnabled();
+          this.emit('media', { audio: this.audioOn, video: this.videoOn });
+        }
+        throw err;
+      });
+    return this.cameraChange;
+  }
+
+  /** The camera is released (off, with black frames standing in). */
+  get cameraReleased(): boolean {
+    return !!this.standIn;
+  }
+
+  /** Put black frames in place of the camera and stop the camera. */
+  private async releaseCamera() {
+    const stream = this.stream;
+    const camera = this.videoTrack;
+    if (this.videoOn || this.standIn || !stream || !camera || !this.encoder) return;
+    const standIn = blackVideoTrack(STAND_IN.width, STAND_IN.height, STAND_IN.fps);
+    this.standIn = standIn;
+    await this.useTrack(stream, camera, standIn.track);
+    this.encoder?.setKeyframeInterval(STAND_IN.keyframeIntervalMs);
+  }
+
+  /** Open the camera again in place of the black frames. */
+  private async reopenCamera() {
+    const stream = this.stream;
+    const standIn = this.standIn;
+    if (!this.videoOn || !standIn || !stream || !this.encoder) return;
+    let camera: MediaStreamTrack;
+    try {
+      camera = (await navigator.mediaDevices.getUserMedia({ video: videoConstraints(this.options) })).getVideoTracks()[0];
+    } catch (err) {
+      if (!this.options.cameraId || !isMissingCameraError(err)) throw err;
+      this.emit('warning', `Camera ${this.options.cameraId} is not available; using the default camera`);
+      this.options.cameraId = undefined;
+      camera = (await navigator.mediaDevices.getUserMedia({ video: videoConstraints(this.options) })).getVideoTracks()[0];
+    }
+    if (this.stream !== stream || this.standIn !== standIn || !this.videoOn) {
+      camera.stop();
+      return;
+    }
+    this.standIn = undefined;
+    this.encoder?.setKeyframeInterval(this.options.keyframeIntervalMs ?? 1000);
+    await this.useTrack(stream, standIn.track, camera);
+    standIn.stop();
+    const settings = camera.getSettings();
+    this.frameSize = { width: settings.width ?? this.frameSize.width, height: settings.height ?? this.frameSize.height };
+    this.emitCamera(camera);
+  }
+
+  private applyEnabled() {
+    this.stream?.getAudioTracks().forEach((t) => (t.enabled = this.audioOn));
+    this.stream?.getVideoTracks().forEach((t) => (t.enabled = this.videoOn));
   }
 
   /** Transport in use while streaming, e.g. "webtransport/datagram", "websocket" or "moq". */
@@ -318,6 +477,21 @@ export class Streamer {
 
   /** Open camera and microphone. A requested camera that doesn't exist falls back to the default one. */
   private async openMedia(audio: AudioOptions | undefined): Promise<MediaStream> {
+    // Starting with the camera off and released: don't open it at all, just the microphone.
+    if (this.options.releaseCameraWhenOff && !this.videoOn) {
+      let stream = new MediaStream();
+      if (audio) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints(audio) });
+        } catch (err) {
+          this.emit('warning', `Microphone unavailable (${(err as Error).message || (err as DOMException).name}); streaming without audio`);
+        }
+      }
+      const standIn = blackVideoTrack(STAND_IN.width, STAND_IN.height, STAND_IN.fps);
+      this.standIn = standIn;
+      stream.addTrack(standIn.track);
+      return stream;
+    }
     try {
       return await this.openCameraAndMicrophone(audio, this.options);
     } catch (err) {
@@ -344,6 +518,73 @@ export class Streamer {
 
   private get videoTrack(): MediaStreamTrack | undefined {
     return this.stream?.getVideoTracks()[0];
+  }
+
+  /** How loud the microphone is right now, 0..1 (smoothed RMS); 0 while muted or not streaming audio. */
+  get audioLevel(): number {
+    return this.audioOn ? (this.audio?.level ?? 0) : 0;
+  }
+
+  /** The microphone in use while streaming audio. */
+  get microphone(): MicrophoneInfo | undefined {
+    const track = this.stream?.getAudioTracks()[0];
+    return track && { id: track.getSettings().deviceId ?? '', label: track.label };
+  }
+
+  /**
+   * Choose the microphone by ID (see listMicrophones()), or undefined for the default one. While
+   * streaming, switches immediately without interrupting the stream (the mute state carries
+   * over); otherwise it applies at the next start. Rejects, keeping the current microphone, if
+   * the new one cannot be opened.
+   */
+  async setMicrophone(microphoneId?: string): Promise<void> {
+    if (this.options.audio === false) {
+      this.emit('warning', 'setMicrophone() does nothing: audio is off for this streamer');
+      return;
+    }
+    // One switch at a time, in call order, so the last call wins.
+    const previous = this.micSwitching;
+    const run = (async () => {
+      await previous?.catch(() => {});
+      await this.switchMicrophone(microphoneId);
+    })();
+    this.micSwitching = run;
+    try {
+      await run;
+    } finally {
+      if (this.micSwitching === run) this.micSwitching = undefined;
+    }
+  }
+
+  private async switchMicrophone(microphoneId: string | undefined): Promise<void> {
+    const current = typeof this.options.audio === 'object' ? this.options.audio : {};
+    const options: AudioOptions = { ...current, microphoneId };
+    const stream = this.stream;
+    const pipeline = this.audio;
+    if (!stream || !pipeline) {
+      this.options.audio = options;
+      return;
+    }
+    // Ask for the rate the encoder already runs at, so it needn't be reconfigured.
+    const constraints = { ...audioConstraints(options), sampleRate: { ideal: pipeline.sampleRate } };
+    const fresh = (await navigator.mediaDevices.getUserMedia({ audio: constraints })).getAudioTracks()[0];
+    if (!fresh) throw new Error('The microphone gave no audio track');
+    if (this.stream !== stream || this.audio !== pipeline) {
+      // Stopped or restarted meanwhile.
+      fresh.stop();
+      this.options.audio = options;
+      return;
+    }
+    this.options.audio = options;
+    fresh.enabled = this.audioOn;
+    const old = stream.getAudioTracks()[0];
+    pipeline.setTrack(fresh);
+    if (old) {
+      stream.removeTrack(old);
+      old.stop();
+    }
+    stream.addTrack(fresh);
+    this.emit('microphone', { id: fresh.getSettings().deviceId ?? microphoneId ?? '', label: fresh.label });
   }
 
   /** The camera in use while streaming. */
@@ -385,6 +626,12 @@ export class Streamer {
 
   private async switchCamera(selection: CameraSelection) {
     const camera: CameraOptions = { ...this.options, cameraId: selection.cameraId, facingMode: selection.facingMode };
+    if (this.standIn) {
+      // Released while off: the choice applies when the camera is turned back on.
+      this.options.cameraId = camera.cameraId;
+      this.options.facingMode = camera.facingMode;
+      return;
+    }
     const stream = this.stream;
     const old = this.videoTrack;
     if (!stream || !old || !this.encoder || (this.state !== 'streaming' && this.state !== 'reconnecting')) {
@@ -436,6 +683,7 @@ export class Streamer {
     await this.encoder?.detach();
     stream.removeTrack(old);
     old.stop();
+    track.enabled = this.videoOn;
     stream.addTrack(track);
     const video = this.options.videoElement;
     if (video) {
@@ -618,7 +866,7 @@ export class Streamer {
       this.photoInfo = await readPhotoInfo(this.options.calibrationPhoto).catch(() => ({}));
       source = 'photo-exif';
     }
-    if (!this.photoInfo?.focalLength35mm) {
+    if (!this.photoInfo?.focalLength35mm && this.options.sensors !== false) {
       const photo = await takePhotoWithImageCapture(track);
       const info = photo ? await readPhotoInfo(photo).catch(() => ({}) as PhotoInfo) : {};
       if (info.focalLength35mm) {
@@ -630,7 +878,7 @@ export class Streamer {
     this.fovSource = this.photoInfo.focalLength35mm ? source : 'default';
     this.lensByCamera.set(cameraId, { info: this.photoInfo, source: this.fovSource });
     this.updateFov(track);
-    if (this.fov?.source === 'default') {
+    if (this.fov?.source === 'default' && this.options.sensors !== false) {
       this.emit('warning', 'No lens EXIF data found; using a default field of view. Calibrate with a native camera photo for accuracy.');
     }
   }
@@ -759,7 +1007,8 @@ export { TsDemuxer, type DemuxedAudioCodec, type DemuxedProgram, type DemuxedSam
 export { createPlayer, h264CodecFromSps, isPlaybackSupported, StreamPlayer, type PlayerOptions, type PlayerState, type PlayerStats } from './player';
 export { TsMuxer, type AudioCodec, type MuxerAudioConfig } from './ts/muxer';
 export { isEncodingSupported } from './encoder';
-export { isAudioEncodingSupported, type AudioOptions } from './audio';
+export { isAudioEncodingSupported, listMicrophones, type AudioOptions, type MicrophoneInfo } from './audio';
+export { LevelMeter, rms } from './levels';
 export { getDeviceId } from './device';
 export { listCameras, type CameraInfo, type CameraOptions, type CameraSelection } from './camera';
 export { isWebTransportSupported, type WebTransportMode } from './webtransport';

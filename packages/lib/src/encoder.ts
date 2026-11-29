@@ -124,6 +124,11 @@ export class FrameEncoder {
     this.forceKeyframe = true;
   }
 
+  /** IDR interval in milliseconds; applies from the next frame. */
+  setKeyframeInterval(ms: number): void {
+    this.options.keyframeIntervalMs = ms;
+  }
+
   /** Target bitrate in bits/s; undefined selects one based on resolution. Applies from the next frame. */
   setBitrate(bitrate: number | undefined): void {
     this.options.bitrate = bitrate;
@@ -160,7 +165,8 @@ export class FrameEncoder {
       } catch {
         // Flushing a failed encoder rejects; nothing left to emit.
       }
-      this.encoder.close();
+      // A second stop() may have closed it while this one was flushing.
+      if ((this.encoder.state as CodecState) !== 'closed') this.encoder.close();
     }
   }
 

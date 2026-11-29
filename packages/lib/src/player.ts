@@ -8,6 +8,7 @@
  * on each animation frame and audio is played as it arrives with a short lead,
  * without A/V sync.
  */
+import { LevelMeter, rms } from './levels';
 import { decodeSt0601, type St0601Metadata } from './klv/st0601';
 import { audioSpecificConfig, fromAdts, fromOpusTs, sampleRateFromIndex } from './ts/audio';
 import { TsDemuxer, type DemuxedAudioCodec, type DemuxedSample } from './ts/demuxer';
@@ -139,6 +140,7 @@ export class StreamPlayer {
 
   private audio?: AudioDecoder;
   private audioKey?: string;
+  private readonly meter = new LevelMeter();
   private audioContext?: AudioContext;
   private ownsAudioContext = false;
   private gain?: GainNode;
@@ -188,6 +190,14 @@ export class StreamPlayer {
     this.gain?.disconnect();
     this.audioContext = this.gain = undefined;
     this.setState('stopped');
+  }
+
+  /**
+   * How loud the stream's audio is right now, 0..1 (smoothed RMS of what was decoded, regardless of
+   * setMuted). Falls to 0 within a second when the sender is silent or muted. For "speaking" cues.
+   */
+  get audioLevel(): number {
+    return this.meter.level;
   }
 
   /** Mute or unmute audio; also resumes the audio context if the browser suspended it. */
@@ -516,11 +526,14 @@ export class StreamPlayer {
     }
     this.stats.audioFramesDecoded++;
     const buffer = ctx.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
+    const planes: Float32Array[] = [];
     for (let ch = 0; ch < data.numberOfChannels; ch++) {
       const plane = new Float32Array(data.numberOfFrames);
       data.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
       buffer.copyToChannel(plane, ch);
+      planes.push(plane);
     }
+    this.meter.push(rms(planes));
     data.close();
 
     const now = ctx.currentTime;
