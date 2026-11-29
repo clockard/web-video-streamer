@@ -359,6 +359,9 @@ TLS_CERT=cert.pem TLS_KEY=key.pem npx web-video-streamer-relay
 | `ADMIN_TOKEN` | — | If set, the `/streams` API requires `Authorization: Bearer <token>`, and `/watch` requires `&token=<token>` |
 | `TLS_CERT` / `TLS_KEY` | — | PEM certificate and key |
 | `WT_HOSTNAMES` | localhost + this host's IPs | Names in the generated certificate |
+| `LISTEN_HOST` | all interfaces | Interface for `PORT`, e.g. `127.0.0.1` when only a local reverse proxy should reach it (the WebTransport port still listens on all) |
+| `MAX_PUBLISH_BITRATE` | no limit | Bits per second a publisher may send, averaged over 2 s; the excess is dropped |
+| `MAX_WT_SESSIONS` / `MAX_WT_SESSIONS_PER_IP` | 1000 / 100 | Open WebTransport sessions allowed in total / per client IP; extra sessions are closed with 1013 |
 
 The relay never sends to a destination not on `ALLOW`, whether auto-assigned or set through the API. The default, `*`, allows any address, so anyone who can reach the `/streams` API can point streams at any host; on a shared network, narrow `ALLOW` (e.g. `10.0.0.5:*`) or set `ADMIN_TOKEN`. It warns at startup if the auto-assign pool isn't covered by `ALLOW`.
 

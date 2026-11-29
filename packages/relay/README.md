@@ -18,6 +18,9 @@ curl -s localhost:8090/streams   # devices and their outputs
 | `ADMIN_TOKEN` | — | If set, the `/streams` API requires `Authorization: Bearer <token>`, and `/watch` requires `&token=<token>` |
 | `TLS_CERT` / `TLS_KEY` | — | PEM certificate and key; otherwise a 13-day self-signed certificate is generated at startup (restart before it expires) |
 | `WT_HOSTNAMES` | localhost + host IPs | Names in the generated certificate |
+| `LISTEN_HOST` | all interfaces | Interface for `PORT`, e.g. `127.0.0.1` when only a local reverse proxy should reach it (the WebTransport port still listens on all) |
+| `MAX_PUBLISH_BITRATE` | no limit | Bits per second a publisher may send, averaged over 2 s; the excess is dropped |
+| `MAX_WT_SESSIONS` / `MAX_WT_SESSIONS_PER_IP` | 1000 / 100 | Open WebTransport sessions allowed in total / per client IP; extra sessions are closed with 1013 |
 
 Programmatic use: `startRelay()`, `StreamRegistry` (including `subscribe()` for viewers), `createRelay()`, `createWatchServer()`, `createWebTransportRelay()`, `generateSelfSignedCertificate()`.
 

@@ -36,6 +36,9 @@ export interface StreamInfo extends StreamMapping {
   viewers: number;
 }
 
+/** The "sending faster than maxBitrate" warning is logged at most this often per device. */
+export const BITRATE_LOG_INTERVAL_MS = 10_000;
+
 export interface StreamRegistryOptions {
   allow: string[];
   /** Host for auto-assigned outputs (default 127.0.0.1). */
@@ -44,6 +47,8 @@ export interface StreamRegistryOptions {
   autoPorts?: [number, number];
   /** JSON file the mappings are kept in; undefined keeps them in memory only. */
   mappingsFile?: string;
+  /** Data a publisher sends faster than this (bits per second, averaged over 2 s) is dropped. */
+  maxBitrate?: number;
   log?: (msg: string) => void;
 }
 
@@ -171,6 +176,34 @@ export class StreamRegistry {
     this.history.set(deviceId, history);
 
     const registry = this;
+    // Token bucket: up to 2 s of maxBitrate in a burst, refilled continuously.
+    const maxBytesPerMs = this.options.maxBitrate ? this.options.maxBitrate / 8 / 1000 : undefined;
+    let allowance = maxBytesPerMs ? maxBytesPerMs * 2000 : 0;
+    let lastRefill = Date.now();
+    // Logged at most every BITRATE_LOG_INTERVAL_MS, with what was dropped since: a publisher
+    // hovering around the limit would otherwise log on nearly every datagram.
+    let lastLogAt = -Infinity;
+    let droppedSinceLog = 0;
+    const withinBitrate = (bytes: number): boolean => {
+      if (!maxBytesPerMs) return true;
+      const now = Date.now();
+      allowance = Math.min(maxBytesPerMs * 2000, allowance + (now - lastRefill) * maxBytesPerMs);
+      lastRefill = now;
+      if (allowance < bytes) {
+        droppedSinceLog += bytes;
+        if (now - lastLogAt >= BITRATE_LOG_INTERVAL_MS) {
+          registry.log(
+            `device ${deviceId} is sending faster than ${this.options.maxBitrate} bit/s; dropped ${(droppedSinceLog / 1000).toFixed(1)} kB` +
+              (Number.isFinite(lastLogAt) ? ` in the last ${((now - lastLogAt) / 1000).toFixed(0)} s` : ''),
+          );
+          lastLogAt = now;
+          droppedSinceLog = 0;
+        }
+        return false;
+      }
+      allowance -= bytes;
+      return true;
+    };
     const live: Live = {
       target,
       socket: this.openSocket(deviceId, target),
@@ -184,7 +217,7 @@ export class StreamRegistry {
           return live.target;
         },
         send(datagram) {
-          if (registry.live.get(deviceId) !== live) return;
+          if (registry.live.get(deviceId) !== live || !withinBitrate(datagram.byteLength)) return;
           live.socket.send(datagram, live.target.port, live.target.host);
           history.bytes += datagram.byteLength;
           live.windowBytes += datagram.byteLength;
@@ -243,6 +276,23 @@ export class StreamRegistry {
     if (viewers) for (const v of viewers) v.end();
     this.save();
     this.log(`device ${deviceId} forgotten`);
+  }
+
+  /**
+   * End a device's live connection now (its client gets `code`, e.g. 1008, which the streamer
+   * treats as final). Returns false if it isn't connected. Viewers stay subscribed.
+   */
+  disconnect(deviceId: string, code = 1008, reason = 'disconnected by the server'): boolean {
+    const live = this.live.get(deviceId);
+    if (!live) return false;
+    this.end(deviceId, live);
+    this.log(`device ${deviceId}: disconnected (${reason})`);
+    try {
+      live.close(code, reason);
+    } catch {
+      // Already closing.
+    }
+    return true;
   }
 
   /**
